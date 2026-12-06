@@ -104,6 +104,42 @@ breakup rules (email 3):
 """
 
 
+_HARD_DEADLINE = 120.0  # seconds for one whole LLM request, no matter what
+
+
+def _post_with_deadline(url: str, headers: dict, body: dict,
+                        deadline: float = _HARD_DEADLINE) -> requests.Response:
+    """POST with a cap on the TOTAL time, not just each socket read.
+
+    requests' timeout only limits each read, and a DNS lookup has no timeout at
+    all. On 25 Nov a request hung for 2+ hours after the network dropped and
+    stalled the whole daily run. The request runs in a daemon thread so a hung
+    one is abandoned (and can't stop the script from exiting).
+    """
+    import threading
+
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            box["resp"] = requests.post(url, headers=headers, json=body, timeout=(15, 60))
+        except BaseException as exc:  # noqa: BLE001 - handed back to the caller
+            box["exc"] = exc
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(deadline)
+    if t.is_alive():
+        raise requests.Timeout(f"LLM request still running after {deadline:.0f}s; abandoned")
+    if "exc" in box:
+        raise box["exc"]
+    return box["resp"]
+
+
+class NetworkDown(Exception):
+    """The network stayed down through a full wait; stop and let run_all retry."""
+
+
 def _call_llm(name: str, category: str, address: str, city: str,
             website: str, domain: str, phone: str, snippet: str,
             source_url: str) -> dict:
@@ -138,7 +174,7 @@ def _call_llm(name: str, category: str, address: str, city: str,
     delay = _NET_BASE_DELAY
     for attempt in range(1, _NET_ATTEMPTS + 1):
         try:
-            resp = requests.post(url, headers=headers, json=body, timeout=60)
+            resp = _post_with_deadline(url, headers, body)
             break
         except (requests.ConnectionError, requests.Timeout) as exc:
             if attempt == _NET_ATTEMPTS:
@@ -220,10 +256,14 @@ def main() -> None:
                     # otherwise fail every remaining lead in a few seconds each
                     # (68 leads lost their opener this way on 17 Nov), so wait
                     # for the network once per lead, then try it again.
-                    if waited or not llm_host or not wait_for_network(
+                    if waited or not llm_host:
+                        raise
+                    if not wait_for_network(
                         (llm_host,), max_wait=900, log=lambda m: print(f"    {m}")
                     ):
-                        raise
+                        # Down for 15+ min: waiting again on every remaining
+                        # lead would stall the run for hours (25 Nov).
+                        raise NetworkDown
                     waited = True
             company = str(result.get("company_name", "")).strip()
             if company:
@@ -237,6 +277,11 @@ def main() -> None:
             db.upsert(lead, stage=args.stage)
             ok += 1
             print(f"  [{i}/{len(leads)}] {lead.business_name[:34]:34} | {(lead.pitch_hook or '')[:70]}")
+        except NetworkDown:
+            left = len(leads) - i + 1
+            print(f"\nNetwork down for 15+ min; stopping with {left} leads left. "
+                  f"Personalized {ok} this run. A re-run picks up where this stopped.")
+            sys.exit(1)
         except Exception as exc:  # noqa: BLE001 - keep going on a single bad lead
             fail += 1
             # Fall back to a cleaned name so the lead is still usable.
